@@ -23,7 +23,8 @@ pub struct ServerConfig {
     pub key: SigningKey,
     /// Caps how long an idle poll is held waiting for data.
     pub max_hold: Duration,
-    /// Declares a downstream packet lost if neither acked nor reported.
+    /// Declares a downstream packet lost if neither acked nor reported. Default 3 s; a session on
+    /// a slower path waits twice its acknowledgement RTT instead, up to 10 s.
     pub loss_timeout: Duration,
     /// Ends sessions that send nothing.
     pub idle_timeout: Duration,
@@ -614,9 +615,7 @@ impl ServerCore {
         let (loss, idle_after) = (self.cfg.loss_timeout, self.cfg.idle_timeout);
         for sid in sids {
             let idle = self.with_session(sid, |core, ss| {
-                if let Some(cutoff) = now.checked_sub(loss) {
-                    ss.s.expire_sent(cutoff);
-                }
+                ss.s.expire_unacked(now, loss);
                 let idle = now.saturating_duration_since(ss.last_seen) > idle_after
                     || ss.s.is_closed()
                     || (!ss.used

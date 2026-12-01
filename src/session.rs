@@ -29,6 +29,13 @@ const MAX_CTRL_QUEUE: usize = 1024;
 /// window grant, OPENED, RESET), so this many fit the control queue with room to spare, and only
 /// a misbehaving peer can overflow it.
 pub(crate) const MAX_STREAMS_CAP: usize = MAX_CTRL_QUEUE / 4;
+/// Caps the server's loss timeout, so a path that stops answering is still noticed.
+const MAX_LOSS_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a lost packet's send time is kept for a late ack. An ack later than this would only
+/// push the loss timeout to its cap, which a slightly earlier one does already.
+const LATE_ACK_WINDOW: Duration = Duration::from_secs(20);
+/// Caps an RTT sample from a lost packet's late ack.
+const MAX_LATE_SAMPLE: Duration = Duration::from_secs(5);
 const _: () = assert!(
     3 * MAX_STREAMS_CAP < MAX_CTRL_QUEUE,
     "capped streams could fill the queue"
@@ -168,6 +175,9 @@ pub struct Session {
     sent: HashMap<u64, SentPkt>,
     /// Server: smoothed time from sending a packet to its ack.
     ack_rtt: Option<Duration>,
+    /// Server: when each packet declared lost was sent, so a late ack of one still yields an RTT
+    /// sample. Kept for LATE_ACK_WINDOW.
+    lost_sent: HashMap<u64, Instant>,
 
     /// Peer packet numbers received, for dedup (trimmed below a window).
     recvd: RangeSet,
@@ -209,6 +219,7 @@ impl Session {
             next_pn: 0,
             sent: HashMap::new(),
             ack_rtt: None,
+            lost_sent: HashMap::new(),
             recvd: RangeSet::default(),
             largest_recv: 0,
             have_recv: false,
@@ -541,6 +552,21 @@ impl Session {
     /// Handles the client's acknowledgement of downstream packets, then declares lost any packet a
     /// later-sent acked one overtook by more than 9/8 of the ack RTT (RFC 9002 §6.1).
     fn on_ack(&mut self, rs: &RangeSet, now: Instant) {
+        // A packet declared lost may still be acked. Its data went out again under a new pn, so
+        // the ack can only be for this send, and without the sample a path whose every ack takes
+        // longer than the base timeout would never raise loss_timeout. Clamped at
+        // MAX_LATE_SAMPLE, which already takes loss_timeout to its cap, so one very late ack
+        // can't hold up the 9/8 rule.
+        let late: Vec<u64> = self
+            .lost_sent
+            .keys()
+            .copied()
+            .filter(|&pn| rs.contains(pn))
+            .collect();
+        for pn in late {
+            let at = self.lost_sent.remove(&pn).expect("listed");
+            self.sample_ack_rtt(now.saturating_duration_since(at).min(MAX_LATE_SAMPLE));
+        }
         let acked: Vec<u64> = self
             .sent
             .keys()
@@ -552,11 +578,7 @@ impl Session {
         };
         for pn in acked {
             let p = self.sent.remove(&pn).expect("listed");
-            let sample = now.saturating_duration_since(p.at);
-            self.ack_rtt = Some(match self.ack_rtt {
-                None => sample,
-                Some(r) => (7 * r + sample) / 8,
-            });
+            self.sample_ack_rtt(now.saturating_duration_since(p.at));
             self.apply_acked(pn, p);
         }
         // RFC 9002's time threshold. Its packet threshold is left out on purpose: answers arrive
@@ -571,6 +593,13 @@ impl Session {
         for pn in lost {
             self.declare_lost(pn);
         }
+    }
+
+    fn sample_ack_rtt(&mut self, sample: Duration) {
+        self.ack_rtt = Some(match self.ack_rtt {
+            None => sample,
+            Some(r) => (7 * r + sample) / 8,
+        });
     }
 
     /// Client: the upstream packet pn was delivered (its query was answered).
@@ -610,6 +639,9 @@ impl Session {
         let Some(p) = self.sent.remove(&pn) else {
             return;
         };
+        if !self.client {
+            self.lost_sent.insert(pn, p.at); // pruned by expire_unacked, which only the server runs
+        }
         if self.reply_of.get(&p.reply_to) == Some(&pn) {
             self.reply_of.remove(&p.reply_to);
         }
@@ -635,17 +667,29 @@ impl Session {
         self.lost_q.extend(p.lost);
     }
 
-    /// Declares lost every packet sent before cutoff.
-    pub(crate) fn expire_sent(&mut self, cutoff: Instant) {
+    /// How long a downstream packet may go unacknowledged before it's declared lost: base, or
+    /// twice the smoothed ack RTT on a path slower than that. A fixed timeout below a slow path's
+    /// round trip would declare every packet lost before its ack could arrive, and resend each one
+    /// for nothing.
+    fn loss_timeout(&self, base: Duration) -> Duration {
+        base.max((2 * self.ack_rtt.unwrap_or_default()).min(MAX_LOSS_TIMEOUT))
+    }
+
+    /// Declares lost every packet unacknowledged for loss_timeout(base), and forgets lost
+    /// packets too old for a late ack to matter.
+    pub(crate) fn expire_unacked(&mut self, now: Instant, base: Duration) {
+        let limit = self.loss_timeout(base);
         let old: Vec<u64> = self
             .sent
             .iter()
-            .filter(|(_, p)| p.at < cutoff)
+            .filter(|(_, p)| now.saturating_duration_since(p.at) > limit)
             .map(|(&pn, _)| pn)
             .collect();
         for pn in old {
             self.declare_lost(pn);
         }
+        self.lost_sent
+            .retain(|_, at| now.saturating_duration_since(*at) <= LATE_ACK_WINDOW);
     }
 
     /// Makes a just-built packet's stream data pending again so the next packet carries a copy:
@@ -1006,6 +1050,116 @@ mod tests {
             Session::new(true, cfg, cipher(), cipher()),
             Session::new(false, cfg, cipher(), cipher()),
         )
+    }
+
+    fn pkt(at: Instant) -> SentPkt {
+        SentPkt {
+            at,
+            streams: Vec::new(),
+            ctrls: Vec::new(),
+            ack: RangeSet::default(),
+            lost: Vec::new(),
+            reply_to: 0,
+        }
+    }
+
+    fn ack_of(pn: u64) -> RangeSet {
+        let mut rs = RangeSet::default();
+        rs.add(pn, pn + 1);
+        rs
+    }
+
+    /// A downstream packet on a path slower than the base loss timeout isn't declared lost
+    /// before its ack could arrive, and one on a path that stopped answering still is.
+    #[test]
+    fn loss_timeout_follows_the_ack_rtt() {
+        let base = Duration::from_secs(3);
+        let ms = Duration::from_millis;
+        for (name, rtt, after, lost) in [
+            ("fast path, past base", ms(200), base + ms(1), true),
+            ("fast path, within base", ms(200), base - ms(1), false),
+            ("slow path, within twice its RTT", ms(4000), ms(5000), false),
+            ("slow path, past twice its RTT", ms(4000), ms(8001), true),
+            (
+                "stalled path, past the cap",
+                ms(60_000),
+                MAX_LOSS_TIMEOUT + ms(1),
+                true,
+            ),
+        ] {
+            let (_, mut s) = pair();
+            let t0 = Instant::now();
+            s.ack_rtt = Some(rtt);
+            s.sent.insert(7, pkt(t0));
+            s.expire_unacked(t0 + after, base);
+            assert_eq!(!s.sent.contains_key(&7), lost, "{name}");
+        }
+    }
+
+    /// On a path whose every ack takes longer than the base timeout, the server still learns the
+    /// path's RTT, from acks of packets it already declared lost, and stops declaring them lost.
+    #[test]
+    fn slow_acks_raise_the_loss_timeout() {
+        let (base, delay, every) = (
+            Duration::from_secs(3),
+            Duration::from_secs(4),
+            Duration::from_millis(200),
+        );
+        let (_, mut s) = pair();
+        let t0 = Instant::now();
+        let mut lost = std::collections::HashSet::new();
+        let steps = 300u64; // 60 s
+        for i in 0..steps {
+            let now = t0 + every * i as u32;
+            s.sent.insert(i, pkt(now));
+            if let Some(d) = (every * i as u32).checked_sub(delay) {
+                s.on_ack(
+                    &ack_of(d.as_millis() as u64 / every.as_millis() as u64),
+                    now,
+                );
+            }
+            let limit = s.loss_timeout(base);
+            lost.extend(
+                s.sent
+                    .iter()
+                    .filter(|(_, p)| now.saturating_duration_since(p.at) > limit)
+                    .map(|(&pn, _)| pn),
+            );
+            s.expire_unacked(now, base);
+        }
+        let rtt = s.ack_rtt.unwrap_or_default();
+        assert!(
+            rtt.abs_diff(delay) <= every,
+            "ack RTT {rtt:?}, want about {delay:?}"
+        );
+        let settle = 20_000 / every.as_millis() as u64;
+        assert!(
+            (settle..steps).all(|pn| !lost.contains(&pn)),
+            "a packet sent after the RTT was learned was declared lost"
+        );
+        // The path stops answering: what's left is lost, and forgotten once no ack can matter.
+        s.expire_unacked(
+            t0 + every * steps as u32 + LATE_ACK_WINDOW + MAX_LOSS_TIMEOUT,
+            base,
+        );
+        assert!(s.sent.is_empty() && s.lost_sent.is_empty());
+    }
+
+    /// A packet declared lost any way, here as the client's LOST report does, still gives an RTT
+    /// sample when its ack comes late, counting at most MAX_LATE_SAMPLE.
+    #[test]
+    fn late_ack_of_a_lost_packet_is_clamped() {
+        let (_, mut s) = pair();
+        let t0 = Instant::now();
+        s.ack_rtt = Some(Duration::from_millis(200));
+        s.sent.insert(5, pkt(t0));
+        s.declare_lost(5);
+        s.on_ack(&ack_of(5), t0 + Duration::from_secs(9));
+        assert_eq!(
+            s.ack_rtt,
+            Some((7 * Duration::from_millis(200) + MAX_LATE_SAMPLE) / 8)
+        );
+        assert!(s.lost_sent.is_empty());
     }
 
     /// Moves one packet from a to b; returns its number.
