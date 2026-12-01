@@ -336,17 +336,22 @@ impl Path {
     /// queries or more expired, and nothing on it was answered in time since this one was sent.
     /// A single late answer on a path that's otherwise on time is left alone.
     ///
-    /// The first estimate an unverified path gets this way clears its losses, which were timeouts
-    /// too short for it, not signs that it's dead: they would otherwise keep a configured resolver
-    /// behind dead ones in pick_path, and get a candidate dropped before a query could use what it
-    /// learned. That happens once: a candidate that keeps failing with the learned timeout is
-    /// dropped as before.
+    /// The first estimate an unverified path gets this way clears its run of losses, which were
+    /// timeouts too short for it, not signs that it's dead. A candidate's loss count is cleared
+    /// too, or discovery would drop it before a query could use what it learned, and so is that of
+    /// a path whose TCP sibling exists, which the count would otherwise rank behind dead
+    /// resolvers; a configured path without one keeps its count, which adds the sibling
+    /// (add_tcp_siblings). That happens once: a candidate that keeps failing with the learned
+    /// timeout is dropped as before.
     fn on_late(&mut self, sent: Instant, rtt: Duration) {
         if (!self.has_rtt || self.consec >= 2) && self.last_success.is_none_or(|t| t < sent) {
             let first = !self.has_rtt;
             self.sample_rtt(rtt);
             if first && self.has_rtt && !self.verified {
-                (self.out_n, self.out_idx, self.consec) = (0, 0, 0);
+                self.consec = 0;
+                if self.candidate || self.sibling {
+                    (self.out_n, self.out_idx) = (0, 0);
+                }
             }
         }
     }
@@ -1523,8 +1528,7 @@ impl ClientCore {
                 }
                 return false; // never answered: drop it
             }
-            // One waiting out its late grace doesn't hold up the next candidate.
-            if p.candidate && p.doomed.is_none() {
+            if p.candidate {
                 probing += 1;
             }
             true
@@ -2105,47 +2109,22 @@ mod tests {
             "a candidate with an RTT estimate wasn't pruned at once"
         );
 
-        let p = &mut c.paths[0];
-        p.verified = false;
-        for _ in 0..3 {
-            p.on_loss(now);
+        for sibling in [false, true] {
+            let p = &mut c.paths[0];
+            (p.verified, p.has_rtt, p.sibling) = (false, false, sibling);
+            (p.out_n, p.out_idx, p.consec) = (0, 0, 0);
+            for _ in 0..3 {
+                p.on_loss(now);
+            }
+            p.on_late(now - rtt, rtt);
+            let want = if sibling { 0 } else { 3 };
+            assert!(
+                p.has_rtt && p.out_n == want && p.consec == 0,
+                "configured path, sibling={sibling}: out_n={} consec={}, want out_n={want}",
+                p.out_n,
+                p.consec
+            );
         }
-        p.on_late(now - rtt, rtt);
-        assert!(
-            p.has_rtt && p.out_n == 0 && p.consec == 0,
-            "configured path: has_rtt={} out_n={} consec={}",
-            p.has_rtt,
-            p.out_n,
-            p.consec
-        );
-    }
-
-    /// A candidate waiting out its late grace doesn't hold up the next one.
-    #[test]
-    fn doomed_candidate_frees_its_slot() {
-        let now = Instant::now();
-        let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key();
-        let mut cfg = ClientConfig::new("t.example.com", key, &["192.0.2.1:53"]);
-        cfg.discovery.enabled = true;
-        cfg.discovery.no_bundled = true;
-        cfg.discovery.want = 3;
-        cfg.discovery.concurrency = 1;
-        cfg.discovery.candidates = vec!["192.0.2.2:53".into(), "192.0.2.3:53".into()];
-        let cands = cfg.discovery.candidates();
-        let mut c = ClientCore::new(cfg, now).unwrap();
-        c.add_candidates(cands);
-        c.paths[0].verified = true;
-        c.discover(now);
-        assert_eq!(c.paths.len(), 2, "no candidate added");
-        for _ in 0..3 {
-            c.paths[1].on_loss(now);
-        }
-        c.discover(now + Duration::from_secs(1));
-        assert_eq!(
-            c.paths.len(),
-            3,
-            "the next candidate wasn't added while the first waits out its grace"
-        );
     }
 
     /// A path whose round trip is around 4 s gets an rto above it, up to MAX_RTO.
