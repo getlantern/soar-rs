@@ -332,9 +332,18 @@ impl Path {
     /// only when the path's rto looks too short: the path has no estimate yet, or its last two
     /// queries or more expired, and nothing on it was answered in time since this one was sent.
     /// A single late answer on a path that's otherwise on time is left alone.
+    ///
+    /// The first estimate an unverified path gets this way clears its losses: they were timeouts
+    /// too short for it, not signs that it's dead, and discovery would otherwise drop the
+    /// candidate before a query could use what it learned. It gets a fresh count once; if it
+    /// keeps failing with the learned timeout, it's dropped as before.
     fn on_late(&mut self, sent: Instant, rtt: Duration) {
         if (!self.has_rtt || self.consec >= 2) && self.last_success.is_none_or(|t| t < sent) {
+            let first = !self.has_rtt;
             self.sample_rtt(rtt);
+            if first && self.has_rtt && !self.verified {
+                (self.out_n, self.out_idx, self.consec) = (0, 0, 0);
+            }
         }
     }
 
@@ -1944,6 +1953,51 @@ mod tests {
             "has_rtt={} srtt={:?}; want the late hello's {rtt:?}",
             p.has_rtt,
             p.srtt
+        );
+    }
+
+    /// A discovered resolver whose first queries all expired, but which then answered one late,
+    /// isn't dropped before a query can use the timeout it learned; if it keeps failing, it still
+    /// is.
+    #[test]
+    fn late_answer_keeps_a_slow_candidate() {
+        let now = Instant::now();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key();
+        let mut cfg = ClientConfig::new("t.example.com", key, &["192.0.2.1:53"]);
+        cfg.discovery.enabled = true;
+        cfg.discovery.no_bundled = true;
+        cfg.discovery.want = 2;
+        cfg.discovery.candidates = vec!["192.0.2.2:53".into()];
+        let cands = cfg.discovery.candidates();
+        let mut c = ClientCore::new(cfg, now).unwrap();
+        c.add_candidates(cands);
+        c.paths[0].verified = true;
+        c.discover(now);
+        assert!(
+            c.paths.len() == 2 && c.paths[1].candidate,
+            "no candidate added"
+        );
+        let id = c.paths[1].id;
+        fn cand(c: &mut ClientCore, id: u64) -> Option<&mut Path> {
+            c.paths.iter_mut().find(|p| p.id == id)
+        }
+        for _ in 0..3 {
+            cand(&mut c, id).unwrap().on_loss(now);
+        }
+        let rtt = Duration::from_millis(2500);
+        cand(&mut c, id).unwrap().on_late(now - rtt, rtt);
+        c.discover(now);
+        assert!(
+            cand(&mut c, id).is_some(),
+            "the candidate was dropped although it had just answered"
+        );
+        for _ in 0..3 {
+            cand(&mut c, id).unwrap().on_loss(now);
+        }
+        c.discover(now);
+        assert!(
+            cand(&mut c, id).is_none(),
+            "a candidate failing with its learned timeout was kept"
         );
     }
 
