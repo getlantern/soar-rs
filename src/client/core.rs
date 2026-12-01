@@ -923,6 +923,7 @@ impl ClientCore {
             if let Some(d) = p.doomed
                 && !p.verified
                 && !p.has_rtt
+                && p.out_n >= 3
             {
                 next = next.min(d + LATE_GRACE);
             }
