@@ -1395,9 +1395,17 @@ impl ClientCore {
         };
         self.pending.remove(&txn);
         let max_win = self.cfg.max_path_window;
-        if !expired && let Some(p) = self.path_mut(path) {
-            p.inflight = p.inflight.saturating_sub(1);
-            p.on_success(now, now.saturating_duration_since(sent), max_win);
+        if let Some(p) = self.path_mut(path) {
+            let rtt = now.saturating_duration_since(sent);
+            if !expired {
+                p.inflight = p.inflight.saturating_sub(1);
+                p.on_success(now, rtt, max_win);
+            } else {
+                // As with a late data answer: without the sample, a resolver slower than the
+                // first 1 s timeout probes with that timeout again, and discovery drops it before
+                // it can learn.
+                p.on_late(sent, rtt);
+            }
         }
         let cfg = StreamConfig {
             stream_window: self.cfg.stream_window,
@@ -1905,6 +1913,37 @@ mod tests {
         assert!(
             p.srtt > Duration::from_millis(300),
             "a run of losses with nothing in time wasn't sampled"
+        );
+    }
+
+    /// An authenticated hello answered after it expired teaches its path the round trip, as a
+    /// late data answer does.
+    #[test]
+    fn late_hello_answer_is_an_rtt_sample() {
+        let now = Instant::now();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+        let cfg = ClientConfig::new("t.example.com", key.verifying_key(), &["192.0.2.1:53"]);
+        let mut c = ClientCore::new(cfg, now).unwrap();
+        c.connect();
+        c.tick(now);
+        let out = c.take_transmits();
+        let q = dns::parse_query(&out[0].msg, &c.zone).unwrap();
+        let rtt = Duration::from_millis(2500);
+        c.tick(c.pending[&q.txn].deadline + Duration::from_millis(1));
+        assert!(c.pending[&q.txn].expired, "the hello didn't expire");
+        let eph = c.sess.as_ref().unwrap().eph.clone();
+        let reply = crypto::server_hello(&key, PublicKey::from(&eph).as_bytes(), 7)
+            .unwrap()
+            .0;
+        let mut msg = Vec::new();
+        dns::put_answer(&mut msg, &q, dns::RCODE_OK, Some(&reply));
+        c.handle_answer(&msg, now + rtt);
+        let p = &c.paths[0];
+        assert!(
+            p.has_rtt && p.srtt == rtt,
+            "has_rtt={} srtt={:?}; want the late hello's {rtt:?}",
+            p.has_rtt,
+            p.srtt
         );
     }
 
