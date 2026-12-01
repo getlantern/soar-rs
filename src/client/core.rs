@@ -307,6 +307,7 @@ impl Path {
         self.record(false);
         self.consec = 0;
         self.verified = true;
+        self.doomed = None;
         self.last_success = Some(now);
         self.successes += 1;
         self.sample_rtt(rtt);
@@ -338,19 +339,14 @@ impl Path {
     ///
     /// The first estimate an unverified path gets this way clears its losses, which were timeouts
     /// too short for it, not signs that it's dead: they would rank it behind dead resolvers, and
-    /// get a candidate dropped before a query could use what it learned. A configured path that
-    /// may still get a TCP sibling (sibling_due) keeps its loss count, which is what adds the
-    /// sibling. That happens once: a candidate that keeps failing with the learned timeout is
-    /// dropped as before.
-    fn on_late(&mut self, sent: Instant, rtt: Duration, sibling_due: bool) {
+    /// get a candidate dropped before a query could use what it learned. That happens once: a
+    /// candidate that keeps failing with the learned timeout is dropped as before.
+    fn on_late(&mut self, sent: Instant, rtt: Duration) {
         if (!self.has_rtt || self.consec >= 2) && self.last_success.is_none_or(|t| t < sent) {
             let first = !self.has_rtt;
             self.sample_rtt(rtt);
             if first && self.has_rtt && !self.verified {
-                self.consec = 0;
-                if self.candidate || !sibling_due {
-                    (self.out_n, self.out_idx) = (0, 0);
-                }
+                (self.out_n, self.out_idx, self.consec) = (0, 0, 0);
             }
         }
     }
@@ -380,11 +376,6 @@ impl Path {
         }
         self.doomed.get_or_insert(now);
         false
-    }
-
-    /// Whether add_tcp_siblings may still give this path a TCP sibling, with TCP mode auto.
-    fn sibling_due(&self, auto: bool) -> bool {
-        auto && !self.tcp && !self.sibling
     }
 
     /// Backs off on runs of losses. Random loss is scattered among successes; a resolver's rate
@@ -929,7 +920,10 @@ impl ClientCore {
                 next = next.min(s);
             }
             // A candidate waiting out its late grace is pruned when it ends.
-            if let Some(d) = p.doomed {
+            if let Some(d) = p.doomed
+                && !p.verified
+                && !p.has_rtt
+            {
                 next = next.min(d + LATE_GRACE);
             }
         }
@@ -1413,7 +1407,6 @@ impl ClientCore {
         s.receive(pn, &plain[2..], now);
         s.acked(up_pn);
         let (max_qname, max_win) = (self.cfg.max_qname, self.cfg.max_path_window);
-        let auto = self.cfg.tcp == TcpMode::Auto;
         let Some(p) = self.path_mut(path) else { return };
         p.max_answered = p.max_answered.max(seq + 1);
         if poll {
@@ -1426,8 +1419,7 @@ impl ClientCore {
             // would otherwise never learn how slow it is, and every query on it would keep
             // expiring before its answer. A path answering on time is left alone, since a late
             // answer there may be a resolver's own retry, whose round trip can't be measured.
-            let due = p.sibling_due(auto);
-            p.on_late(sent, rtt, due);
+            p.on_late(sent, rtt);
             return;
         }
         p.inflight = p.inflight.saturating_sub(1);
@@ -1451,7 +1443,6 @@ impl ClientCore {
         };
         self.pending.remove(&txn);
         let max_win = self.cfg.max_path_window;
-        let auto = self.cfg.tcp == TcpMode::Auto;
         if let Some(p) = self.path_mut(path) {
             let rtt = now.saturating_duration_since(sent);
             if !expired {
@@ -1461,8 +1452,7 @@ impl ClientCore {
                 // As with a late data answer: without the sample, a resolver slower than the
                 // first 1 s timeout probes with that timeout again, and discovery drops it before
                 // it can learn.
-                let due = p.sibling_due(auto);
-                p.on_late(sent, rtt, due);
+                p.on_late(sent, rtt);
             }
         }
         let cfg = StreamConfig {
@@ -1936,7 +1926,7 @@ mod tests {
         let late = Duration::from_millis(2500);
         let mut c = one_path(t0);
         let p = &mut c.paths[0];
-        p.on_late(t0, late, false);
+        p.on_late(t0, late);
         assert!(
             p.has_rtt && p.srtt == late,
             "a cold path didn't learn its RTT"
@@ -1948,7 +1938,7 @@ mod tests {
         warm(p);
         p.consec = 3;
         p.last_success = Some(t0 + Duration::from_millis(100));
-        p.on_late(t0, late, false);
+        p.on_late(t0, late);
         assert_eq!(
             p.srtt,
             Duration::from_millis(300),
@@ -1958,7 +1948,7 @@ mod tests {
         warm(p);
         p.consec = 1;
         p.last_success = Some(t0 - Duration::from_millis(100));
-        p.on_late(t0, late, false);
+        p.on_late(t0, late);
         assert_eq!(
             p.srtt,
             Duration::from_millis(300),
@@ -1967,7 +1957,7 @@ mod tests {
 
         warm(p);
         p.consec = 2;
-        p.on_late(t0, late, false);
+        p.on_late(t0, late);
         assert!(
             p.srtt > Duration::from_millis(300),
             "a run of losses with nothing in time wasn't sampled"
@@ -2034,7 +2024,7 @@ mod tests {
             cand(&mut c, id).unwrap().on_loss(now);
         }
         let rtt = Duration::from_millis(2500);
-        cand(&mut c, id).unwrap().on_late(now - rtt, rtt, false);
+        cand(&mut c, id).unwrap().on_late(now - rtt, rtt);
         c.discover(now);
         assert!(
             cand(&mut c, id).is_some(),
@@ -2113,7 +2103,7 @@ mod tests {
         c.discover(now);
         let rtt = Duration::from_millis(3500);
         let i = at(&mut c);
-        c.paths[i].on_late(now - rtt, rtt, false);
+        c.paths[i].on_late(now - rtt, rtt);
         c.discover(now + LATE_GRACE + Duration::from_millis(1));
         assert!(
             has(&c, slow),
@@ -2129,28 +2119,20 @@ mod tests {
             "a candidate with an RTT estimate wasn't pruned at once"
         );
 
-        // A configured path keeps its loss count only while it may still get a TCP sibling.
-        for (auto, sibling, keep) in [
-            (true, false, true),
-            (true, true, false),
-            (false, false, false),
-        ] {
-            let p = &mut c.paths[0];
-            (p.verified, p.has_rtt, p.sibling) = (false, false, sibling);
-            (p.out_n, p.out_idx, p.consec) = (0, 0, 0);
-            for _ in 0..3 {
-                p.on_loss(now);
-            }
-            let due = p.sibling_due(auto);
-            p.on_late(now - rtt, rtt, due);
-            let want = if keep { 3 } else { 0 };
-            assert!(
-                p.has_rtt && p.out_n == want && p.consec == 0,
-                "configured path, auto={auto} sibling={sibling}: out_n={} consec={}, want out_n={want}",
-                p.out_n,
-                p.consec
-            );
+        // A configured path's losses are cleared too.
+        let p = &mut c.paths[0];
+        (p.verified, p.has_rtt) = (false, false);
+        (p.out_n, p.out_idx, p.consec) = (0, 0, 0);
+        for _ in 0..3 {
+            p.on_loss(now);
         }
+        p.on_late(now - rtt, rtt);
+        assert!(
+            p.has_rtt && p.out_n == 0 && p.consec == 0,
+            "configured path: out_n={} consec={}",
+            p.out_n,
+            p.consec
+        );
     }
 
     /// A candidate waiting out its late grace still counts toward concurrency, wakes the client
@@ -2192,6 +2174,35 @@ mod tests {
         assert!(
             c.paths.iter().all(|p| p.id != id),
             "not pruned when the grace ended, with a probe in flight"
+        );
+    }
+
+    /// A doomed candidate that then answers in time stops scheduling the grace's wake, or the
+    /// client would wake every millisecond.
+    #[test]
+    fn verified_candidate_no_longer_wakes_for_its_grace() {
+        let now = Instant::now();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key();
+        let mut cfg = ClientConfig::new("t.example.com", key, &["192.0.2.1:53"]);
+        cfg.discovery.enabled = true;
+        cfg.discovery.no_bundled = true;
+        cfg.discovery.want = 2;
+        cfg.discovery.candidates = vec!["192.0.2.2:53".into()];
+        let cands = cfg.discovery.candidates();
+        let mut c = ClientCore::new(cfg, now).unwrap();
+        c.add_candidates(cands);
+        c.paths[0].verified = true;
+        c.discover(now);
+        for _ in 0..3 {
+            c.paths[1].on_loss(now);
+        }
+        c.discover(now);
+        let max_win = c.cfg.max_path_window;
+        c.paths[1].on_success(now, Duration::from_millis(300), max_win);
+        let t = now + LATE_GRACE + Duration::from_secs(1);
+        assert!(
+            c.poll_timeout(t) >= t + Duration::from_millis(500),
+            "the client would wake every millisecond"
         );
     }
 
