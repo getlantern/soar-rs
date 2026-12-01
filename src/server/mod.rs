@@ -217,35 +217,68 @@ async fn serve_stream(sh: &Arc<Shared>, k: StreamKey, w: &Wake) {
         r = sh.dial.dial(&addr) => r,
         _ = async { loop { w.read.notified().await; if aborted() { break } } } => return,
     };
-    let Ok(tcp) = dialed else {
+    let Ok(mut tcp) = dialed else {
         sh.run(|c, now| c.refuse(k, now)).await;
         return;
     };
+    let dialed_at = Instant::now();
     // Tell the client the destination is reachable: a caller that must know a connection is up
     // before sending waits for this.
     sh.run(|c, now| c.opened(k, now)).await;
 
+    // The client can't start a TLS handshake until OPENED reaches it, and each handshake message
+    // then crosses the tunnel in round trips of seconds, while some destinations (Google's front
+    // end: about 10 s) close a connection whose handshake hasn't finished soon after it was
+    // accepted. So on tls_port the server waits until the client's first record is whole, and
+    // unless that came at once, sends it on a connection dialed then, so the destination's clock
+    // starts with the handshake. Other ports relay at once, as a destination there may speak
+    // first.
+    let (mut first, mut first_eof) = (Vec::new(), false);
+    if holds_first_record(&addr, sh.dial.tls_port) {
+        let Ok(Ok(rec)) =
+            tokio::time::timeout(sh.dial.first_record_wait, read_first_record(sh, k, w)).await
+        else {
+            return;
+        };
+        if rec.tls && dialed_at.elapsed() > REUSE_DIAL_WITHIN {
+            // The first connection may still be inside the destination's window, so it carries
+            // the stream if a new one can't be had, and the redial gets only a short time.
+            if let Ok(Ok(fresh)) =
+                tokio::time::timeout(sh.dial.redial_timeout, sh.dial.dial(&addr)).await
+            {
+                tcp = fresh;
+            }
+        }
+        (first, first_eof) = (rec.bytes, rec.eof);
+    }
+
     let (mut rd, mut wr) = tcp.into_split();
     let up = async {
-        let mut buf = vec![0u8; 16 << 10];
+        // The held first bytes go out ahead of the rest, through the same cancellable write.
+        let mut buf = vec![0u8; (16 << 10).max(first.len())];
+        let mut n = first.len();
+        buf[..n].copy_from_slice(&first);
+        let mut eof = first_eof;
         loop {
-            match sh.read(k, w, &mut buf).await {
-                Read::Data(n) => {
-                    // A destination that stops reading would block this forever: give up when
-                    // the stream is aborted or its session ends, as the downstream side does.
-                    let write = wr.write_all(&buf[..n]);
-                    tokio::pin!(write);
-                    loop {
-                        tokio::select! {
-                            r = &mut write => break r.map_err(|_| End::Failed)?,
-                            _ = w.read.notified() => if sh.lock().aborted(k) { return Err(End::Failed) },
-                        }
+            if n > 0 {
+                // A destination that stops reading would block this forever: give up when the
+                // stream is aborted or its session ends, as the downstream side does.
+                let write = wr.write_all(&buf[..n]);
+                tokio::pin!(write);
+                loop {
+                    tokio::select! {
+                        r = &mut write => break r.map_err(|_| End::Failed)?,
+                        _ = w.read.notified() => if sh.lock().aborted(k) { return Err(End::Failed) },
                     }
                 }
-                Read::Eof => {
-                    let _ = wr.shutdown().await;
-                    return Ok(());
-                }
+            }
+            if eof {
+                let _ = wr.shutdown().await;
+                return Ok(());
+            }
+            match sh.read(k, w, &mut buf).await {
+                Read::Data(m) => n = m,
+                Read::Eof => (n, eof) = (0, true),
                 _ => return Err(End::Failed),
             }
         }
@@ -289,6 +322,88 @@ async fn serve_stream(sh: &Arc<Shared>, k: StreamKey, w: &Wake) {
             }
         }
     }
+}
+
+/// How soon after the first dial a stream's first TLS record must arrive for that connection to
+/// carry it, rather than a fresh one.
+const REUSE_DIAL_WITHIN: Duration = Duration::from_secs(1);
+
+/// The largest plaintext TLS record, as a ClientHello arrives in (RFC 8446 §5.1).
+const MAX_TLS_RECORD: usize = 1 << 14;
+
+/// The TLS content type a ClientHello's record carries.
+const RECORD_TYPE_HANDSHAKE: u8 = 22;
+
+/// Whether a stream to addr waits for its first record: on tls_port, TLS clients speak first.
+fn holds_first_record(addr: &str, tls_port: u16) -> bool {
+    addr.rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        == Some(tls_port)
+}
+
+/// The client's first bytes on a stream.
+struct FirstRecord {
+    bytes: Vec<u8>,
+    /// They start a TLS record, read whole unless the client finished the stream first.
+    tls: bool,
+    /// The client finished the stream after them.
+    eof: bool,
+}
+
+/// Reads into buf until it's full or the client finishes the stream; returns how much it read.
+async fn read_full(sh: &Arc<Shared>, k: StreamKey, w: &Wake, buf: &mut [u8]) -> io::Result<usize> {
+    let mut off = 0;
+    while off < buf.len() {
+        match sh.read(k, w, &mut buf[off..]).await {
+            Read::Data(n) => off += n,
+            Read::Eof => break,
+            _ => return Err(io::ErrorKind::ConnectionReset.into()),
+        }
+    }
+    Ok(off)
+}
+
+/// Reads the client's first bytes: a whole TLS record when they start one, as a ClientHello
+/// does, and otherwise just the bytes that showed they don't, which are relayed with what
+/// follows. Fails only when the stream does.
+async fn read_first_record(sh: &Arc<Shared>, k: StreamKey, w: &Wake) -> io::Result<FirstRecord> {
+    let done = |b: &[u8], tls, eof| FirstRecord {
+        bytes: b.to_vec(),
+        tls,
+        eof,
+    };
+    let mut hdr = [0u8; 5];
+    if read_full(sh, k, w, &mut hdr[..1]).await? == 0 {
+        return Ok(done(&[], false, true));
+    }
+    if hdr[0] != RECORD_TYPE_HANDSHAKE {
+        return Ok(done(&hdr[..1], false, false));
+    }
+    if read_full(sh, k, w, &mut hdr[1..2]).await? == 0 {
+        return Ok(done(&hdr[..1], false, true));
+    }
+    // Every TLS version's record carries major version 3; anything else isn't TLS, and is
+    // relayed without waiting for a length that means nothing.
+    if hdr[1] != 3 {
+        return Ok(done(&hdr[..2], false, false));
+    }
+    let n = read_full(sh, k, w, &mut hdr[2..]).await?;
+    if n < 3 {
+        return Ok(done(&hdr[..2 + n], false, true));
+    }
+    let size = usize::from(u16::from_be_bytes([hdr[3], hdr[4]]));
+    if size > MAX_TLS_RECORD {
+        return Ok(done(&hdr, false, false));
+    }
+    let mut rec = vec![0u8; 5 + size];
+    rec[..5].copy_from_slice(&hdr);
+    let n = read_full(sh, k, w, &mut rec[5..]).await?;
+    rec.truncate(5 + n);
+    Ok(FirstRecord {
+        bytes: rec,
+        tls: true,
+        eof: n < size,
+    })
 }
 
 #[cfg(test)]

@@ -16,6 +16,13 @@ pub struct DialPolicy {
     /// Allow non-public destinations (lab use only).
     pub allow_private: bool,
     pub timeout: Duration,
+    /// Streams to this port wait for the client's first TLS record before relaying, and send a
+    /// slow one on a fresh connection (see serve_stream). TLS clients speak first on 443.
+    pub tls_port: u16,
+    /// How long a stream to tls_port waits for the client's first record.
+    pub first_record_wait: Duration,
+    /// Bounds the dial that replaces a stream's first connection.
+    pub redial_timeout: Duration,
 }
 
 impl Default for DialPolicy {
@@ -24,6 +31,13 @@ impl Default for DialPolicy {
             allow_ports: Some(vec![80, 443]),
             allow_private: false,
             timeout: Duration::from_secs(15),
+            tls_port: 443,
+            // A client's pooled connection may sit untaken for a while, and its request still
+            // has to cross the tunnel.
+            first_record_wait: Duration::from_secs(60),
+            // A dial from the server takes milliseconds, and the first connection, kept if the
+            // redial fails, is running out its handshake window meanwhile.
+            redial_timeout: Duration::from_secs(2),
         }
     }
 }
