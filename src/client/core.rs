@@ -111,6 +111,12 @@ const MAX_PENDING: usize = 60_000;
 const LIMIT_CLASSES: usize = 16;
 const OUTCOME_WINDOW: usize = 20;
 const LATE_GRACE: Duration = Duration::from_secs(3);
+/// Caps rto. Recursive resolvers retry upstream on their own timers, so a path can take seconds
+/// per query and still deliver; the cap must sit above that, or every query on such a path
+/// expires before its answer and the path never gets going. A path learns its RTT from answers
+/// up to LATE_GRACE past the first 1 s timeout, so up to about 4 s; the cap leaves room for its
+/// variance, and stays well under DEAD_SESSION_AFTER, so a lost query and its retry fit.
+const MAX_RTO: Duration = Duration::from_secs(6);
 const HELLO_RETRY: Duration = Duration::from_secs(1);
 const MAX_HELLO_PATHS: usize = 16;
 /// A session that gets no authenticated answer for this long while queries are outstanding is
@@ -278,7 +284,7 @@ impl Path {
             return Duration::from_secs(1);
         }
         (self.srtt + (4 * self.rttvar).max(Duration::from_millis(50)))
-            .clamp(Duration::from_millis(200), Duration::from_secs(3))
+            .clamp(Duration::from_millis(200), MAX_RTO)
     }
 
     fn loss_rate(&self) -> f64 {
@@ -300,21 +306,36 @@ impl Path {
         self.verified = true;
         self.last_success = Some(now);
         self.successes += 1;
-        if !rtt.is_zero() {
-            if !self.has_rtt {
-                (self.srtt, self.rttvar, self.has_rtt) = (rtt, rtt / 2, true);
-            } else {
-                let d = self.srtt.abs_diff(rtt);
-                self.rttvar = (3 * self.rttvar + d) / 4;
-                self.srtt = (7 * self.srtt + rtt) / 8;
-            }
-        }
+        self.sample_rtt(rtt);
         if self.cwnd < self.ssthresh {
             self.cwnd += 1.0;
         } else {
             self.cwnd += 1.0 / self.cwnd;
         }
         self.cwnd = self.cwnd.min(max_win as f64);
+    }
+
+    fn sample_rtt(&mut self, rtt: Duration) {
+        if rtt.is_zero() {
+            return;
+        }
+        if !self.has_rtt {
+            (self.srtt, self.rttvar, self.has_rtt) = (rtt, rtt / 2, true);
+        } else {
+            let d = self.srtt.abs_diff(rtt);
+            self.rttvar = (3 * self.rttvar + d) / 4;
+            self.srtt = (7 * self.srtt + rtt) / 8;
+        }
+    }
+
+    /// Takes the round trip of a query sent at `sent` and answered after it expired as a sample
+    /// only when the path's rto looks too short: the path has no estimate yet, or its last two
+    /// queries or more expired, and nothing on it was answered in time since this one was sent.
+    /// A single late answer on a path that's otherwise on time is left alone.
+    fn on_late(&mut self, sent: Instant, rtt: Duration) {
+        if (!self.has_rtt || self.consec >= 2) && self.last_success.is_none_or(|t| t < sent) {
+            self.sample_rtt(rtt);
+        }
     }
 
     /// Backs off on runs of losses. Random loss is scattered among successes; a resolver's rate
@@ -1169,7 +1190,9 @@ impl ClientCore {
         let payload = s.seal.seal_up(cs.sid, pn, &plain);
         let mut timeout = timeout_base;
         if !data {
-            timeout += hold;
+            // The hold the query asks for, which the header caps at 1.5 s, not the configured
+            // one: waiting out a longer hold would only delay a lost poll's retry.
+            timeout += Duration::from_millis(100 * u64::from(hold_class));
         }
         cs.unanswered.get_or_insert(now);
         let generation = cs.generation;
@@ -1341,7 +1364,14 @@ impl ClientCore {
         if poll {
             p.max_poll_answered = p.max_poll_answered.max(seq + 1);
         }
+        let rtt = now.saturating_duration_since(sent).saturating_sub(held);
         if late {
+            // The query already counted as lost. Its round trip is a sample only if no answer on
+            // this path came in time since it was sent: then rto is too short for the path, which
+            // would otherwise never learn how slow it is, and every query on it would keep
+            // expiring before its answer. A path answering on time is left alone, since a late
+            // answer there may be a resolver's own retry, whose round trip can't be measured.
+            p.on_late(sent, rtt);
             return;
         }
         p.inflight = p.inflight.saturating_sub(1);
@@ -1349,11 +1379,7 @@ impl ClientCore {
             p.probing = false;
             p.name_len = max_qname;
         }
-        p.on_success(
-            now,
-            now.saturating_duration_since(sent).saturating_sub(held),
-            max_win,
-        );
+        p.on_success(now, rtt, max_win);
         p.size_outcome(class, false, now);
     }
 
@@ -1828,6 +1854,151 @@ mod tests {
 
     /// An authenticated answer restarts the liveness clock while other queries are still out,
     /// so if every path then dies the session is still presumed lost.
+    fn one_path(now: Instant) -> ClientCore {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key();
+        ClientCore::new(
+            ClientConfig::new("t.example.com", key, &["192.0.2.1:53"]),
+            now,
+        )
+        .unwrap()
+    }
+
+    /// A late answer is an RTT sample only when the path's rto looks too short: no estimate yet,
+    /// or a run of two or more expiries, and nothing on the path answered in time since the
+    /// query was sent.
+    #[test]
+    fn late_answer_sampled_only_when_nothing_came_in_time() {
+        let t0 = Instant::now();
+        let late = Duration::from_millis(2500);
+        let mut c = one_path(t0);
+        let p = &mut c.paths[0];
+        p.on_late(t0, late);
+        assert!(
+            p.has_rtt && p.srtt == late,
+            "a cold path didn't learn its RTT"
+        );
+
+        let warm = |p: &mut Path| {
+            (p.srtt, p.rttvar, p.has_rtt) = (Duration::from_millis(300), Duration::ZERO, true);
+        };
+        warm(p);
+        p.consec = 3;
+        p.last_success = Some(t0 + Duration::from_millis(100));
+        p.on_late(t0, late);
+        assert_eq!(
+            p.srtt,
+            Duration::from_millis(300),
+            "sampled although an answer came in time after sending"
+        );
+
+        warm(p);
+        p.consec = 1;
+        p.last_success = Some(t0 - Duration::from_millis(100));
+        p.on_late(t0, late);
+        assert_eq!(
+            p.srtt,
+            Duration::from_millis(300),
+            "sampled after a single loss on a quiet path"
+        );
+
+        warm(p);
+        p.consec = 2;
+        p.on_late(t0, late);
+        assert!(
+            p.srtt > Duration::from_millis(300),
+            "a run of losses with nothing in time wasn't sampled"
+        );
+    }
+
+    /// A path whose round trip is around 4 s gets an rto above it, up to MAX_RTO.
+    #[test]
+    fn rto_cap_leaves_room_for_a_slow_path() {
+        let mut c = one_path(Instant::now());
+        let p = &mut c.paths[0];
+        (p.srtt, p.rttvar, p.has_rtt) = (Duration::from_secs(4), Duration::from_millis(300), true);
+        assert_eq!(p.rto(), Duration::from_millis(5200));
+        p.rttvar = Duration::from_secs(1);
+        assert_eq!(p.rto(), Duration::from_secs(6));
+    }
+
+    /// On a resolver slower than the first 1 s timeout, the answer to an expired query teaches
+    /// the path its round trip, and a poll waits only for the hold its header asks for, not a
+    /// longer configured one.
+    #[test]
+    fn slow_path_learns_its_round_trip() {
+        let now = Instant::now();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key();
+        let mut cfg = ClientConfig::new("t.example.com", key, &["192.0.2.1:53"]);
+        cfg.hold = Duration::from_secs(5);
+        let mut c = ClientCore::new(cfg, now).unwrap();
+        c.paths[0].verified = true;
+        let pc = || crate::crypto::PacketCipher {
+            key: [1; 32],
+            iv: [2; 12],
+            hp: [3; 32],
+        };
+        let scfg = StreamConfig {
+            stream_window: 1 << 16,
+            send_buffer: 1 << 16,
+            max_streams: 4,
+        };
+        c.sess = Some(ClientSession {
+            generation: 1,
+            eph: StaticSecret::from([4; 32]),
+            s: Some(Session::new(true, scfg, pc(), pc())),
+            sid: 1,
+            backlog: 0,
+            last_auth: Some(now),
+            used: true,
+            first_hello: None,
+            unanswered: None,
+        });
+        // A poll: the session has nothing to send.
+        let id = c.paths[0].id;
+        c.send_data(id, now, false);
+        let poll = c
+            .pending
+            .values()
+            .find(|q| q.poll)
+            .expect("a poll went out");
+        assert!(
+            poll.deadline - poll.sent <= Duration::from_millis(2500),
+            "a poll waits {:?}, past rto plus the 1.5 s encoded hold",
+            poll.deadline - poll.sent
+        );
+        c.pending.clear();
+        c.paths[0].inflight = 0;
+        c.take_transmits();
+
+        let r = c.open_stream("a:1").unwrap();
+        c.write(r, b"GET").unwrap();
+        c.tick(now);
+        let out = c.take_transmits();
+        assert!(!out.is_empty(), "nothing was sent");
+        let q = dns::parse_query(&out[0].msg, &c.zone).unwrap();
+        let up_pn = c.pending[&q.txn].pn;
+        let deadline = c.pending[&q.txn].deadline;
+        c.tick(deadline + Duration::from_millis(1));
+        assert!(c.pending[&q.txn].expired, "the query didn't expire");
+        let payload = pc().seal_down(0, up_pn, &[0, 0, frames::PING, 0, 0, 0]);
+        let mut msg = Vec::new();
+        dns::put_answer(&mut msg, &q, dns::RCODE_OK, Some(&payload));
+        let rtt = Duration::from_millis(2500);
+        c.handle_answer(&msg, now + rtt);
+        let p = &c.paths[0];
+        assert!(
+            p.has_rtt && p.srtt == rtt,
+            "the late answer wasn't a sample: has_rtt={} srtt={:?}",
+            p.has_rtt,
+            p.srtt
+        );
+        assert!(
+            p.rto() > rtt,
+            "rto {:?} still below the round trip",
+            p.rto()
+        );
+    }
+
     #[test]
     fn liveness_clock_restarts_with_queries_out() {
         let now = Instant::now();
