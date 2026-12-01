@@ -192,3 +192,19 @@ async fn destination_first_on_another_port() {
         .unwrap();
     assert_eq!(&b, b"220 hi\r\n");
 }
+
+/// A client that finishes the stream partway through its first record still has what it sent
+/// delivered, and the destination sees the end.
+#[tokio::test(flavor = "multi_thread")]
+async fn client_finishing_mid_record_is_relayed() {
+    let (dest, port, conns) = start_origin(false, false).await;
+    let c = start(port, Duration::from_secs(60)).await;
+    let mut conn = c.connect(&dest).await.unwrap();
+    let h = hello();
+    conn.write_all(&h[..50]).await.unwrap();
+    conn.shutdown().await.unwrap();
+    wait_for(&conns, "the partial record and the end", |v| {
+        v.iter().any(|c| c.got == h[..50] && c.closed)
+    })
+    .await;
+}

@@ -1852,8 +1852,6 @@ mod tests {
         assert_eq!(c.cfg.max_streams, MAX_STREAMS_CAP);
     }
 
-    /// An authenticated answer restarts the liveness clock while other queries are still out,
-    /// so if every path then dies the session is still presumed lost.
     fn one_path(now: Instant) -> ClientCore {
         let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key();
         ClientCore::new(
@@ -1999,6 +1997,8 @@ mod tests {
         );
     }
 
+    /// An authenticated answer restarts the liveness clock while other queries are still out,
+    /// so if every path then dies the session is still presumed lost.
     #[test]
     fn liveness_clock_restarts_with_queries_out() {
         let now = Instant::now();

@@ -243,10 +243,14 @@ async fn serve_stream(sh: &Arc<Shared>, k: StreamKey, w: &Wake) {
         if rec.tls && dialed_at.elapsed() > REUSE_DIAL_WITHIN {
             // The first connection may still be inside the destination's window, so it carries
             // the stream if a new one can't be had, and the redial gets only a short time.
-            if let Ok(Ok(fresh)) =
-                tokio::time::timeout(sh.dial.redial_timeout, sh.dial.dial(&addr)).await
-            {
-                tcp = fresh;
+            // An abort cancels it, as it does the first dial.
+            let redial = tokio::time::timeout(sh.dial.redial_timeout, sh.dial.dial(&addr));
+            tokio::select! {
+                r = redial => if let Ok(Ok(fresh)) = r { tcp = fresh },
+                _ = async { loop { w.read.notified().await; if aborted() { break } } } => return,
+            }
+            if aborted() {
+                return;
             }
         }
         (first, first_eof) = (rec.bytes, rec.eof);
