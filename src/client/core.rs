@@ -224,6 +224,9 @@ struct Path {
     sibling: bool,
     /// Added by discovery; pruned if it never answers.
     candidate: bool,
+    /// When discovery found this candidate failed without an RTT estimate. It's pruned a
+    /// LATE_GRACE later, unless a late answer meanwhile shows it's only slow.
+    doomed: Option<Instant>,
     created: Instant,
     /// The record type carrying answers: TXT, or AAAA where TXT is refused.
     qtype: u16,
@@ -333,18 +336,36 @@ impl Path {
     /// queries or more expired, and nothing on it was answered in time since this one was sent.
     /// A single late answer on a path that's otherwise on time is left alone.
     ///
-    /// The first estimate an unverified path gets this way clears its losses: they were timeouts
-    /// too short for it, not signs that it's dead, and discovery would otherwise drop the
-    /// candidate before a query could use what it learned. It gets a fresh count once; if it
+    /// The first estimate an unverified path gets this way clears its run of losses, which were
+    /// timeouts too short for it, not signs that it's dead; a candidate's loss count too, so
+    /// discovery doesn't drop it before a query can use what it learned. That happens once: if it
     /// keeps failing with the learned timeout, it's dropped as before.
     fn on_late(&mut self, sent: Instant, rtt: Duration) {
         if (!self.has_rtt || self.consec >= 2) && self.last_success.is_none_or(|t| t < sent) {
             let first = !self.has_rtt;
             self.sample_rtt(rtt);
             if first && self.has_rtt && !self.verified {
-                (self.out_n, self.out_idx, self.consec) = (0, 0, 0);
+                self.consec = 0;
+                if self.candidate {
+                    (self.out_n, self.out_idx) = (0, 0);
+                }
             }
         }
+    }
+
+    /// Whether a candidate failed without ever answering in time. One with no RTT estimate yet
+    /// gets a LATE_GRACE first: its queries may only have expired too soon for it, and a late
+    /// answer in that time teaches it its round trip (on_late). A dead one is pruned that much
+    /// later, however many probes it sends meanwhile.
+    fn failed(&mut self, now: Instant) -> bool {
+        if self.out_n < 3 || self.inflight > 0 {
+            return false;
+        }
+        if self.has_rtt {
+            return true;
+        }
+        let doomed = *self.doomed.get_or_insert(now);
+        now.saturating_duration_since(doomed) > LATE_GRACE
     }
 
     /// Backs off on runs of losses. Random loss is scattered among successes; a resolver's rate
@@ -689,6 +710,7 @@ impl ClientCore {
             tcp_up: false,
             sibling: false,
             candidate: false,
+            doomed: None,
             created: now,
             qtype: dns::TYPE_TXT,
             srtt: Duration::ZERO,
@@ -1484,14 +1506,14 @@ impl ClientCore {
         // must not keep discovery stopped while untried candidates remain.
         let (mut verified, mut healthy, mut probing) = (0, 0, 0);
         let mut stopped = Vec::new();
-        self.paths.retain(|p| {
+        self.paths.retain_mut(|p| {
             if p.verified {
                 verified += 1;
                 healthy += usize::from(Self::healthy(p, now));
                 return true;
             }
             if p.candidate
-                && (p.out_n >= 3 && p.inflight == 0
+                && (p.failed(now)
                     || p.tcp && now.saturating_duration_since(p.created) > Duration::from_secs(10))
             {
                 if p.tcp {
@@ -1998,6 +2020,89 @@ mod tests {
         assert!(
             cand(&mut c, id).is_none(),
             "a candidate failing with its learned timeout was kept"
+        );
+    }
+
+    /// A candidate that failed without an RTT estimate is kept for LATE_GRACE, long enough for a
+    /// probe on a 3 to 4 s path to be answered late; a dead one is still pruned once that has
+    /// passed, even while it keeps probing, and one that already learned its RTT is pruned at
+    /// once. A configured resolver's late answer clears its run of losses but not its count.
+    #[test]
+    fn failed_candidate_waits_out_the_late_grace() {
+        let now = Instant::now();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key();
+        let mut cfg = ClientConfig::new("t.example.com", key, &["192.0.2.1:53"]);
+        cfg.discovery.enabled = true;
+        cfg.discovery.no_bundled = true;
+        cfg.discovery.want = 2;
+        cfg.discovery.candidates = vec!["192.0.2.2:53".into(), "192.0.2.3:53".into()];
+        let cands = cfg.discovery.candidates();
+        let mut c = ClientCore::new(cfg, now).unwrap();
+        c.add_candidates(cands);
+        c.paths[0].verified = true;
+        c.discover(now);
+        assert!(
+            c.paths.len() == 2 && c.paths[1].candidate,
+            "no candidate added"
+        );
+        let has = |c: &ClientCore, id: u64| c.paths.iter().any(|p| p.id == id);
+        let dead = c.paths[1].id;
+        for _ in 0..3 {
+            c.paths[1].on_loss(now);
+        }
+        c.discover(now);
+        assert!(has(&c, dead), "dropped before a late answer could come");
+        c.paths[1].inflight = 1; // it keeps probing
+        c.discover(now + Duration::from_secs(1));
+        c.paths[1].inflight = 0;
+        c.paths[1].on_loss(now + Duration::from_secs(2));
+        c.discover(now + LATE_GRACE + Duration::from_millis(1));
+        assert!(!has(&c, dead), "a dead candidate outlived the late grace");
+
+        let now = now + Duration::from_secs(60);
+        c.discover(now);
+        let slow = c
+            .paths
+            .iter()
+            .find(|p| p.candidate)
+            .expect("a second candidate")
+            .id;
+        let at = |c: &mut ClientCore| c.paths.iter().position(|p| p.id == slow).unwrap();
+        for _ in 0..3 {
+            let i = at(&mut c);
+            c.paths[i].on_loss(now);
+        }
+        c.discover(now);
+        let rtt = Duration::from_millis(3500);
+        let i = at(&mut c);
+        c.paths[i].on_late(now - rtt, rtt);
+        c.discover(now + LATE_GRACE + Duration::from_millis(1));
+        assert!(
+            has(&c, slow),
+            "a slow candidate that answered late was dropped"
+        );
+        for _ in 0..3 {
+            let i = at(&mut c);
+            c.paths[i].on_loss(now);
+        }
+        c.discover(now + LATE_GRACE + Duration::from_millis(2));
+        assert!(
+            !has(&c, slow),
+            "a candidate with an RTT estimate wasn't pruned at once"
+        );
+
+        let p = &mut c.paths[0];
+        p.verified = false;
+        for _ in 0..3 {
+            p.on_loss(now);
+        }
+        p.on_late(now - rtt, rtt);
+        assert!(
+            p.has_rtt && p.out_n == 3 && p.consec == 0,
+            "configured path: has_rtt={} out_n={} consec={}",
+            p.has_rtt,
+            p.out_n,
+            p.consec
         );
     }
 
