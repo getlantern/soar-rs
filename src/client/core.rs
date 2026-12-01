@@ -336,19 +336,17 @@ impl Path {
     /// queries or more expired, and nothing on it was answered in time since this one was sent.
     /// A single late answer on a path that's otherwise on time is left alone.
     ///
-    /// The first estimate an unverified path gets this way clears its run of losses, which were
-    /// timeouts too short for it, not signs that it's dead; a candidate's loss count too, so
-    /// discovery doesn't drop it before a query can use what it learned. That happens once: if it
-    /// keeps failing with the learned timeout, it's dropped as before.
+    /// The first estimate an unverified path gets this way clears its losses, which were timeouts
+    /// too short for it, not signs that it's dead: they would otherwise keep a configured resolver
+    /// behind dead ones in pick_path, and get a candidate dropped before a query could use what it
+    /// learned. That happens once: a candidate that keeps failing with the learned timeout is
+    /// dropped as before.
     fn on_late(&mut self, sent: Instant, rtt: Duration) {
         if (!self.has_rtt || self.consec >= 2) && self.last_success.is_none_or(|t| t < sent) {
             let first = !self.has_rtt;
             self.sample_rtt(rtt);
             if first && self.has_rtt && !self.verified {
-                self.consec = 0;
-                if self.candidate {
-                    (self.out_n, self.out_idx) = (0, 0);
-                }
+                (self.out_n, self.out_idx, self.consec) = (0, 0, 0);
             }
         }
     }
@@ -358,7 +356,11 @@ impl Path {
     /// answer in that time teaches it its round trip (on_late). A dead one is pruned that much
     /// later, however many probes it sends meanwhile.
     fn failed(&mut self, now: Instant) -> bool {
-        if self.out_n < 3 || self.inflight > 0 {
+        if self.out_n < 3 {
+            self.doomed = None; // its losses were reset: judge it afresh
+            return false;
+        }
+        if self.inflight > 0 {
             return false;
         }
         if self.has_rtt {
@@ -1521,7 +1523,8 @@ impl ClientCore {
                 }
                 return false; // never answered: drop it
             }
-            if p.candidate {
+            // One waiting out its late grace doesn't hold up the next candidate.
+            if p.candidate && p.doomed.is_none() {
                 probing += 1;
             }
             true
@@ -2051,6 +2054,7 @@ mod tests {
             c.paths[1].on_loss(now);
         }
         c.discover(now);
+        c.discover(now + LATE_GRACE - Duration::from_millis(1));
         assert!(has(&c, dead), "dropped before a late answer could come");
         c.paths[1].inflight = 1; // it keeps probing
         c.discover(now + Duration::from_secs(1));
@@ -2068,6 +2072,16 @@ mod tests {
             .expect("a second candidate")
             .id;
         let at = |c: &mut ClientCore| c.paths.iter().position(|p| p.id == slow).unwrap();
+        // Losses reset another way (AAAA after a refusal) give a fresh grace too.
+        for _ in 0..3 {
+            let i = at(&mut c);
+            c.paths[i].on_loss(now);
+        }
+        c.discover(now);
+        let i = at(&mut c);
+        (c.paths[i].out_n, c.paths[i].out_idx, c.paths[i].consec) = (0, 0, 0);
+        c.discover(now + Duration::from_secs(5));
+        let now = now + Duration::from_secs(5);
         for _ in 0..3 {
             let i = at(&mut c);
             c.paths[i].on_loss(now);
@@ -2098,11 +2112,39 @@ mod tests {
         }
         p.on_late(now - rtt, rtt);
         assert!(
-            p.has_rtt && p.out_n == 3 && p.consec == 0,
+            p.has_rtt && p.out_n == 0 && p.consec == 0,
             "configured path: has_rtt={} out_n={} consec={}",
             p.has_rtt,
             p.out_n,
             p.consec
+        );
+    }
+
+    /// A candidate waiting out its late grace doesn't hold up the next one.
+    #[test]
+    fn doomed_candidate_frees_its_slot() {
+        let now = Instant::now();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key();
+        let mut cfg = ClientConfig::new("t.example.com", key, &["192.0.2.1:53"]);
+        cfg.discovery.enabled = true;
+        cfg.discovery.no_bundled = true;
+        cfg.discovery.want = 3;
+        cfg.discovery.concurrency = 1;
+        cfg.discovery.candidates = vec!["192.0.2.2:53".into(), "192.0.2.3:53".into()];
+        let cands = cfg.discovery.candidates();
+        let mut c = ClientCore::new(cfg, now).unwrap();
+        c.add_candidates(cands);
+        c.paths[0].verified = true;
+        c.discover(now);
+        assert_eq!(c.paths.len(), 2, "no candidate added");
+        for _ in 0..3 {
+            c.paths[1].on_loss(now);
+        }
+        c.discover(now + Duration::from_secs(1));
+        assert_eq!(
+            c.paths.len(),
+            3,
+            "the next candidate wasn't added while the first waits out its grace"
         );
     }
 
